@@ -14,7 +14,11 @@ import (
 var assets embed.FS
 var tables, _ = assets.ReadFile("tables.bin")
 
-const pairingFrames = 64 // experimental continuous press; not a hardware guarantee
+// pairingFrames is an experimental continuous press of ~9.7 s on one counter
+// (repeat nibble cycling 1..15,0 like a held remote). Nice manuals ask to hold
+// the new remote's key at least 7 s (OXI receivers) or 8 s (Era motors) in the
+// "copy from a paired remote" procedure. Not verified on Broadlink hardware.
+const pairingFrames = 96
 
 func packet(serial uint32, counter uint16, button, repeats int, format string) (string, error) {
 	if repeats < 1 || repeats > 15 {

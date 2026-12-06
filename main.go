@@ -180,7 +180,7 @@ func run() error {
 	if _, e = readState(c.State); e != nil {
 		return fmt.Errorf("state unavailable (run init for a new installation): %w", e)
 	}
-	s := &Service{c: c, token: os.Getenv("BRIDGE_TOKEN"), haToken: os.Getenv("HA_TOKEN"), client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	s := &Service{c: c, token: os.Getenv("BRIDGE_TOKEN"), haToken: os.Getenv("HA_TOKEN"), client: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	srv := &http.Server{Addr: c.Listen, Handler: s, ReadHeaderTimeout: 5 * time.Second}
 	log.Printf("listening on %s; enabled=%v", c.Listen, c.Enabled)
 	return srv.ListenAndServe()

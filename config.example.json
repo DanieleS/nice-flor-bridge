@@ -7,6 +7,6 @@
   "format": "b1",
   "repeats": 7,
   "channels": {
-    "living_room": {"serial": 2097153, "initial_next_counter": 0}
+    "living_room": {"serial": 2097153, "initial_next_counter": 1}
   }
 }

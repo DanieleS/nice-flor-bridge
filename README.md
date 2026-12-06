@@ -30,16 +30,45 @@ Run a single bridge instance per set of serials, and never reuse a serial that b
 1. Install Go 1.24+, then `go test -race ./...` and `go build -o nice-flor-bridge .` (or build the Dockerfile).
 2. Copy `config.example.json` to `config.json`:
    - `ha_url`, `remote_entity` (your Broadlink `remote.*` entity), `format` (`b1` for RM4 Pro, `b2` for older RM Pro);
-   - `channels`: one entry per shutter, each with a **new, unique** random 28-bit decimal `serial` and `initial_next_counter` (0 is fine for a brand-new serial);
+   - `channels`: one entry per shutter, each with a **new, unique** random 28-bit decimal `serial` and `initial_next_counter` (start at 1 for a brand-new serial);
    - `state_file`: a persistent local path. Channels added later start from their `initial_next_counter` automatically.
 3. Create the state once: `./nice-flor-bridge init config.json` (it refuses to overwrite an existing file).
-4. Pair each virtual remote with its receiver (see below), then set `"enabled": true`.
+4. Set `"enabled": true` and start the bridge (next step), then pair each virtual remote with its receiver (see below).
 5. Run `BRIDGE_TOKEN=... HA_TOKEN=... ./nice-flor-bridge serve config.json`. `HA_TOKEN` is an HA long-lived token; `BRIDGE_TOKEN` is a long random secret. Keep the API on a private network.
 6. Merge `homeassistant.example.yaml` into HA, put `nice_bridge_authorization: "Bearer <BRIDGE_TOKEN>"` in `secrets.yaml`, restart HA. The cover calls `POST /cover/<channel>/open|stop|close`.
 
-## Pairing
+## Pairing (experimental, untested on Broadlink)
 
-Pair each virtual remote following the receiver/motor manual. `POST /pair/<channel>/<open|stop|close>` with headers `Authorization: Bearer <BRIDGE_TOKEN>` and `X-Pairing-Confirm: long-press` sends one experimental "long press" (64 consecutive frames, ~6.5 s, single counter). Whether the Broadlink transmits it intact and whether receivers need it is still unverified.
+The virtual remote has a new serial, so the receiver must learn it once. Most Nice receivers/motors support **copying from an already paired remote** without touching the control unit. Check your model's manual; the installer may have disabled this.
+
+| Device | Copy procedure | Source |
+|---|---|---|
+| OXI receiver | hold NEW ≥ 7 s → OLD 3 presses → NEW 1 press | OXI manual |
+| FLOR-S remotes / FLOX2R | hold NEW ≥ 5 s → OLD 3 slow presses → NEW 1 press | Nice FLOR-S instructions |
+| Era Mat A tubular motor | hold NEW 8 s → OLD 3 pulses (0.5 s) → NEW 1 pulse, 60 s per step | Era Mat A manual |
+
+The "hold NEW" step is the problem: a normal command is only 7 frames (~0.7 s), and HA's `num_repeats` inserts gaps of ≥ 0.4 s that would look like separate presses. So the bridge has a dedicated endpoint that sends **one** Broadlink packet with 96 consecutive frames on a single counter (~9.7 s of RF, 10,568 bytes; the repeat nibble cycles like a held remote):
+
+```sh
+curl -X POST -H "Authorization: Bearer $BRIDGE_TOKEN" -H "X-Pairing-Confirm: long-press" \
+  http://BRIDGE:8080/pair/living_room/stop
+```
+
+Procedure with the bridge enabled (`"enabled": true`; pairing is refused while disabled):
+
+1. Stand near the receiver with the old remote. Call `/pair/<channel>/<button>` (the "hold NEW" step).
+2. When it ends, press the old remote's same-function key 3 times slowly.
+3. Call the normal command once: `POST /cover/<channel>/<button>` (the "NEW 1 press" step).
+4. Send a couple of normal commands and check the shutter moves.
+
+Prior art: Flipper Zero users report pairing an emulated Flor-S remote this way (hold ~5–7 s, old remote 3×, new 1×). Nobody has reported doing it through a Broadlink.
+
+**Open risks — test before relying on it:**
+- **Broadlink packet size/duration.** python-broadlink and HA don't limit the payload, but the RM4 Pro / RM Pro firmware limit is undocumented; a ~10 KB packet may be truncated, rejected or ignored silently. Long RF codes are reported to be slow on the RM4 Pro.
+- **Timeouts and duplicates.** python-broadlink resends a packet every 1 s until the device answers (timeout ~5 s in HA). If the device only answers after transmitting, the hold may be sent twice or HA may report an error even though RF went out. Both are harmless for the counter (same code), but the bridge may answer 502.
+- **Best check:** watch the transmission with an SDR (e.g. RTL-SDR + `rtl_433` or URH) and confirm one continuous ~9.7 s burst with no gaps before trying it on the receiver. Without an SDR, just try it: a failed attempt only costs a counter.
+
+If copying is disabled or doesn't work, fall back to the receiver key (OXI "Mode 1": hold key A until the LED lights, then the hold step) or the motor's power-cycle procedure from its manual.
 
 ## Attribution
 

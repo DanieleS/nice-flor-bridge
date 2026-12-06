@@ -27,7 +27,7 @@ func checkLongPacket(t *testing.T, code, format string, button int) {
 	} else if raw[0] != 0xb2 || int(binary.LittleEndian.Uint16(raw[2:4])) != len(raw)-4 {
 		t.Fatal("b2 header")
 	}
-	if len(raw) != header+7040 {
+	if len(raw) != header+pairingFrames*110 {
 		t.Fatalf("packet bytes %d", len(raw))
 	}
 	data := raw[header:]
@@ -49,7 +49,7 @@ func checkLongPacket(t *testing.T, code, format string, button int) {
 		return n
 	}
 	var baseline uint64
-	for frame := 1; frame <= 64; frame++ {
+	for frame := 1; frame <= pairingFrames; frame++ {
 		if pulse() != 49 || pulse() != 49 {
 			t.Fatal("preamble")
 		}
@@ -67,7 +67,7 @@ func checkLongPacket(t *testing.T, code, format string, button int) {
 			t.Fatal("trailer")
 		}
 		gap := pulse()
-		if (frame < 64 && gap != 553) || (frame == 64 && gap != 1500) {
+		if (frame < pairingFrames && gap != 553) || (frame == pairingFrames && gap != 1500) {
 			t.Fatalf("gap %d", gap)
 		}
 		plain := word ^ 0xfffffffffffff
@@ -85,7 +85,7 @@ func checkLongPacket(t *testing.T, code, format string, button int) {
 			t.Fatalf("rolling data changed at frame %d", frame)
 		}
 	}
-	if pos != len(data) || ticks != 212147 {
+	if pos != len(data) || ticks != pairingFrames*3300+947 {
 		t.Fatalf("pos=%d ticks=%d", pos, ticks)
 	}
 }
@@ -113,7 +113,7 @@ func TestPairingPacket(t *testing.T) {
 			}
 		}
 	}
-	if _, e := encodeFrames(1, 1, 1, 65, "b1"); e == nil {
+	if _, e := encodeFrames(1, 1, 1, pairingFrames+1, "b1"); e == nil {
 		t.Fatal("unbounded")
 	}
 	if _, e := packet(1, 1, 1, 16, "b1"); e == nil {
