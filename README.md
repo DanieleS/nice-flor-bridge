@@ -39,7 +39,7 @@ Run a single bridge instance per set of serials, and never reuse a serial that b
 
 ## Pairing
 
-PAIRING_SECTION
+Pair each virtual remote following the receiver/motor manual. `POST /pair/<channel>/<open|stop|close>` with headers `Authorization: Bearer <BRIDGE_TOKEN>` and `X-Pairing-Confirm: long-press` sends one experimental "long press" (64 consecutive frames, ~6.5 s, single counter). Whether the Broadlink transmits it intact and whether receivers need it is still unverified.
 
 ## Attribution
 
