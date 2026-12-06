@@ -43,6 +43,7 @@ The virtual remote has a new serial, so the receiver must learn it once. Most Ni
 
 | Device | Copy procedure | Source |
 |---|---|---|
+| TT control units (e.g. TT2N), Mode I | hold NEW ■ ≥ 5 s until a long flash → OLD ■ 3 slow presses (1 s on / 1 s off) → NEW ■ held until the first of 3 long flashes | TT2N manual, table A2 |
 | OXI receiver | hold NEW ≥ 7 s → OLD 3 presses → NEW 1 press | OXI manual |
 | FLOR-S remotes / FLOX2R | hold NEW ≥ 5 s → OLD 3 slow presses → NEW 1 press | Nice FLOR-S instructions |
 | Era Mat A tubular motor | hold NEW 8 s → OLD 3 pulses (0.5 s) → NEW 1 pulse, 60 s per step | Era Mat A manual |
@@ -58,7 +59,7 @@ Procedure with the bridge enabled (`"enabled": true`; pairing is refused while d
 
 1. Stand near the receiver with the old remote. Call `/pair/<channel>/<button>` (the "hold NEW" step).
 2. When it ends, press the old remote's same-function key 3 times slowly.
-3. Call the normal command once: `POST /cover/<channel>/<button>` (the "NEW 1 press" step).
+3. Call the normal command once: `POST /cover/<channel>/<button>` (the "NEW 1 press" step). Receivers that want this last press held until a confirmation flash (TT units) may need `/pair` here too; try the normal press first, it only costs a counter.
 4. Send a couple of normal commands and check the shutter moves.
 
 Prior art: Flipper Zero users report pairing an emulated Flor-S remote this way (hold ~5–7 s, old remote 3×, new 1×). Nobody has reported doing it through a Broadlink.
@@ -68,7 +69,7 @@ Prior art: Flipper Zero users report pairing an emulated Flor-S remote this way 
 - **Timeouts and duplicates.** python-broadlink resends a packet every 1 s until the device answers (timeout ~5 s in HA). If the device only answers after transmitting, the hold may be sent twice or HA may report an error even though RF went out. Both are harmless for the counter (same code), but the bridge may answer 502.
 - **Best check:** watch the transmission with an SDR (e.g. RTL-SDR + `rtl_433` or URH) and confirm one continuous ~9.7 s burst with no gaps before trying it on the receiver. Without an SDR, just try it: a failed attempt only costs a counter.
 
-If copying is disabled or doesn't work, fall back to the receiver key (OXI "Mode 1": hold key A until the LED lights, then the hold step) or the motor's power-cycle procedure from its manual.
+On TT units use the ■ (stop) key for every step and an old remote memorised in Mode I; two short flashes followed by a long one mean memorisation is locked, six long flashes mean memory is full (30 remotes). If copying is disabled or doesn't work, fall back to the receiver key (OXI "Mode 1": hold key A until the LED lights, then the hold step) or the motor's power-cycle procedure from its manual.
 
 ## Attribution
 
