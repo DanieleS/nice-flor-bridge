@@ -14,8 +14,18 @@ import (
 var assets embed.FS
 var tables, _ = assets.ReadFile("tables.bin")
 
+const pairingFrames = 64 // experimental continuous press; not a hardware guarantee
+
 func packet(serial uint32, counter uint16, button, repeats int, format string) (string, error) {
-	if serial > 0xfffffff || (button != 1 && button != 2 && button != 4) || repeats < 1 || repeats > 15 || (format != "b1" && format != "b2") || len(tables) != 131328 {
+	if repeats < 1 || repeats > 15 {
+		return "", fmt.Errorf("invalid encoding parameters")
+	}
+	return encodeFrames(serial, counter, button, repeats, format)
+}
+
+// encodeFrames permits only bounded packets; the repetition field is four bits.
+func encodeFrames(serial uint32, counter uint16, button, repeats int, format string) (string, error) {
+	if serial > 0xfffffff || (button != 1 && button != 2 && button != 4) || repeats < 1 || repeats > pairingFrames || (format != "b1" && format != "b2") || len(tables) != 131328 {
 		return "", fmt.Errorf("invalid encoding parameters")
 	}
 	enc := uint64(binary.LittleEndian.Uint16(tables[int(counter)*2:]))
@@ -31,7 +41,7 @@ func packet(serial uint32, counter uint16, button, repeats int, format string) (
 		}
 	}
 	for rep := 1; rep <= repeats; rep++ {
-		word := (uint64(button)<<48 | (uint64(rep^button^15)<<4|((s>>24)^ki)&15)<<40 | enc<<24 | (((s>>16)&255)^ki)<<16 | (((s>>8)&255)^ki)<<8 | ((s & 255) ^ ki)) ^ 0xfffffffffffff
+		word := (uint64(button)<<48 | (uint64((rep&15)^button^15)<<4|((s>>24)^ki)&15)<<40 | enc<<24 | (((s>>16)&255)^ki)<<16 | (((s>>8)&255)^ki)<<8 | ((s & 255) ^ ki)) ^ 0xfffffffffffff
 		add(1492)
 		add(1492)
 		for bit := 51; bit >= 0; bit-- {

@@ -112,8 +112,13 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) != 3 || parts[0] != "cover" {
+	if len(parts) != 3 || (parts[0] != "cover" && parts[0] != "pair") {
 		http.NotFound(w, r)
+		return
+	}
+	pairing := parts[0] == "pair"
+	if pairing && r.Header.Get("X-Pairing-Confirm") != "long-press" {
+		http.Error(w, "explicit pairing confirmation required", http.StatusBadRequest)
 		return
 	}
 	ch, ok := s.c.Channels[parts[1]]
@@ -145,7 +150,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "state unavailable", 500)
 		return
 	}
-	code, e := packet(ch.Serial, counter, button, s.c.Repeats, s.c.Format)
+	var code string
+	if pairing {
+		code, e = encodeFrames(ch.Serial, counter, button, pairingFrames, s.c.Format)
+	} else {
+		code, e = packet(ch.Serial, counter, button, s.c.Repeats, s.c.Format)
+	}
 	if e != nil {
 		http.Error(w, "encoding failed", 500)
 		return
