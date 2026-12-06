@@ -1,0 +1,12 @@
+{
+  "enabled": false,
+  "listen": "127.0.0.1:8080",
+  "state_file": "./state.json",
+  "ha_url": "http://127.0.0.1:8123",
+  "remote_entity": "remote.broadlink_rm4_pro",
+  "format": "b1",
+  "repeats": 7,
+  "channels": {
+    "living_room": {"serial": 2097153, "initial_next_counter": 0}
+  }
+}

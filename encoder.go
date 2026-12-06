@@ -1,0 +1,63 @@
+package main
+
+// Port of galerio/nice-flors-rolling-code-ha encode_command.py, MIT;
+// see LICENSE.upstream and README for attribution.
+import (
+	"embed"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"math"
+)
+
+//go:embed tables.bin
+var assets embed.FS
+var tables, _ = assets.ReadFile("tables.bin")
+
+func packet(serial uint32, counter uint16, button, repeats int, format string) (string, error) {
+	if serial > 0xfffffff || (button != 1 && button != 2 && button != 4) || repeats < 1 || repeats > 15 || (format != "b1" && format != "b2") || len(tables) != 131328 {
+		return "", fmt.Errorf("invalid encoding parameters")
+	}
+	enc := uint64(binary.LittleEndian.Uint16(tables[int(counter)*2:]))
+	ki := uint64(tables[131072+int(counter&255)]) ^ (enc & 255)
+	s := uint64(serial)
+	var data []byte
+	add := func(us int) {
+		ticks := int(math.RoundToEven(float64(us) * 269 / 8192))
+		if ticks < 256 {
+			data = append(data, byte(ticks))
+		} else {
+			data = append(data, 0, byte(ticks>>8), byte(ticks))
+		}
+	}
+	for rep := 1; rep <= repeats; rep++ {
+		word := (uint64(button)<<48 | (uint64(rep^button^15)<<4|((s>>24)^ki)&15)<<40 | enc<<24 | (((s>>16)&255)^ki)<<16 | (((s>>8)&255)^ki)<<8 | ((s & 255) ^ ki)) ^ 0xfffffffffffff
+		add(1492)
+		add(1492)
+		for bit := 51; bit >= 0; bit-- {
+			if word&(uint64(1)<<bit) != 0 {
+				add(487)
+				add(1035)
+			} else {
+				add(1035)
+				add(487)
+			}
+		}
+		add(1492)
+		if rep == repeats {
+			add(45680)
+		} else {
+			add(16842)
+		}
+	}
+	var out []byte
+	if format == "b1" {
+		out = []byte{0xb1, 0xc0, 0, 0, 0, 0, 0, 0}
+		binary.LittleEndian.PutUint16(out[2:], uint16(len(data)+4))
+		binary.LittleEndian.PutUint32(out[4:], 433920)
+	} else {
+		out = []byte{0xb2, 0, 0, 0}
+		binary.LittleEndian.PutUint16(out[2:], uint16(len(data)))
+	}
+	return "b64:" + base64.StdEncoding.EncodeToString(append(out, data...)), nil
+}

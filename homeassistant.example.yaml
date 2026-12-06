@@ -1,0 +1,29 @@
+# Merge into configuration.yaml. Replace address and entity ID. No position feedback.
+# Put nice_bridge_authorization: "Bearer YOUR_BRIDGE_TOKEN" in secrets.yaml.
+rest_command:
+  nice_cover_open:
+    url: "http://BRIDGE_IP:8080/cover/living_room/open"
+    method: POST
+    headers:
+      Authorization: !secret nice_bridge_authorization
+  nice_cover_stop:
+    url: "http://BRIDGE_IP:8080/cover/living_room/stop"
+    method: POST
+    headers:
+      Authorization: !secret nice_bridge_authorization
+  nice_cover_close:
+    url: "http://BRIDGE_IP:8080/cover/living_room/close"
+    method: POST
+    headers:
+      Authorization: !secret nice_bridge_authorization
+
+template:
+  - cover:
+      - name: Living Room Shutter
+        device_class: shutter
+        open_cover:
+          - action: rest_command.nice_cover_open
+        stop_cover:
+          - action: rest_command.nice_cover_stop
+        close_cover:
+          - action: rest_command.nice_cover_close
