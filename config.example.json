@@ -2,8 +2,6 @@
   "enabled": false,
   "listen": "127.0.0.1:8080",
   "state_file": "./state.json",
-  "identity": "replace-with-random-installation-id",
-  "backup_url": "http://10.44.0.2:8081",
   "ha_url": "http://127.0.0.1:8123",
   "remote_entity": "remote.broadlink_rm4_pro",
   "format": "b1",

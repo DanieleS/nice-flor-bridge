@@ -12,11 +12,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -25,22 +24,20 @@ type Channel struct {
 	Next   uint32 `json:"initial_next_counter"`
 }
 type Config struct {
-	Enabled   bool               `json:"enabled"`
-	Listen    string             `json:"listen"`
-	State     string             `json:"state_file"`
-	HAURL     string             `json:"ha_url"`
-	Remote    string             `json:"remote_entity"`
-	Format    string             `json:"format"`
-	Repeats   int                `json:"repeats"`
-	Channels  map[string]Channel `json:"channels"`
-	BackupURL string             `json:"backup_url"`
-	Identity  string             `json:"identity"`
+	Enabled  bool               `json:"enabled"`
+	Listen   string             `json:"listen"`
+	State    string             `json:"state_file"`
+	HAURL    string             `json:"ha_url"`
+	Remote   string             `json:"remote_entity"`
+	Format   string             `json:"format"`
+	Repeats  int                `json:"repeats"`
+	Channels map[string]Channel `json:"channels"`
 }
 type Service struct {
-	c                           Config
-	token, haToken, backupToken string
-	client                      *http.Client
-	mu                          sync.Mutex
+	c              Config
+	token, haToken string
+	client         *http.Client
+	mu             sync.Mutex
 }
 
 var nameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -49,10 +46,6 @@ func validate(c Config) error {
 	u, e := url.Parse(c.HAURL)
 	if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("invalid ha_url")
-	}
-	bu, be := url.Parse(c.BackupURL)
-	if be != nil || bu.Scheme != "http" || bu.Host == "" || bu.User != nil || bu.RawQuery != "" || bu.Fragment != "" || bu.Path != "" || !nameRE.MatchString(c.Identity) || len(c.Identity) < 16 {
-		return errors.New("backup_url must be a private HTTP origin and identity must be at least 16 safe characters")
 	}
 	if c.Listen == "" || c.State == "" || !strings.HasPrefix(c.Remote, "remote.") || (c.Format != "b1" && c.Format != "b2") || c.Repeats < 1 || c.Repeats > 15 || len(c.Channels) == 0 {
 		return errors.New("invalid configuration")
@@ -80,26 +73,6 @@ func readConfig(path string) (Config, error) {
 	}
 	return c, e
 }
-func syncDir(path string) error {
-	f, e := os.Open(filepath.Dir(path))
-	if e != nil {
-		return e
-	}
-	defer f.Close()
-	return f.Sync()
-}
-func lock(path string) (*os.File, error) {
-	f, e := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		return nil, e
-	}
-	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); e != nil {
-		f.Close()
-		return nil, e
-	}
-	return f, nil
-}
-func unlock(f *os.File) { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	expected := sha256.Sum256([]byte("Bearer " + s.token))
 	actual := sha256.Sum256([]byte(r.Header.Get("Authorization")))
@@ -138,13 +111,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	l, e := lock(s.c.State)
-	if e != nil {
-		http.Error(w, "state unavailable", 500)
-		return
-	}
-	defer unlock(l)
-	counter, e := s.reserveDual(ch)
+	counter, e := reserve(s.c, ch)
 	if e != nil {
 		log.Printf("counter: %v", e)
 		http.Error(w, "state unavailable", 500)
@@ -183,33 +150,37 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, `{"accepted":true}`)
 }
 func run() error {
-	if len(os.Args) != 3 || (os.Args[1] != "serve" && os.Args[1] != "init" && os.Args[1] != "backup-init" && os.Args[1] != "backup-serve") {
-		return errors.New("usage: nice-flor-bridge init|serve|backup-init|backup-serve config.json")
+	usage := errors.New("usage: nice-flor-bridge init|serve config.json | advance config.json <channel> <n>")
+	if len(os.Args) < 3 {
+		return usage
 	}
 	c, e := readConfig(os.Args[2])
 	if e != nil {
 		return e
 	}
-	if os.Args[1] == "init" || os.Args[1] == "backup-init" {
-		return createState(c)
-	}
-	if os.Getenv("BACKUP_TOKEN") == "" {
-		return errors.New("BACKUP_TOKEN required")
-	}
-	if _, e = readState(c); e != nil {
-		return fmt.Errorf("state unavailable: %w", e)
-	}
-	if os.Args[1] == "backup-serve" {
-		srv := &http.Server{Addr: c.Listen, Handler: &backupHandler{c: c, token: os.Getenv("BACKUP_TOKEN")}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
-		return srv.ListenAndServe()
+	switch {
+	case os.Args[1] == "init" && len(os.Args) == 3:
+		return initState(c)
+	case os.Args[1] == "advance" && len(os.Args) == 5:
+		n, e := strconv.ParseUint(os.Args[4], 10, 16)
+		if e != nil || n == 0 {
+			return errors.New("n must be between 1 and 65535")
+		}
+		v, e := advance(c, os.Args[3], uint32(n))
+		if e == nil {
+			log.Printf("channel %s: next counter is now %d", os.Args[3], v)
+		}
+		return e
+	case os.Args[1] != "serve" || len(os.Args) != 3:
+		return usage
 	}
 	if os.Getenv("BRIDGE_TOKEN") == "" || os.Getenv("HA_TOKEN") == "" {
 		return errors.New("BRIDGE_TOKEN and HA_TOKEN required")
 	}
-	if _, e = os.Stat(c.State); e != nil {
-		return fmt.Errorf("initialize state first: %w", e)
+	if _, e = readState(c.State); e != nil {
+		return fmt.Errorf("state unavailable (run init for a new installation): %w", e)
 	}
-	s := &Service{c: c, token: os.Getenv("BRIDGE_TOKEN"), haToken: os.Getenv("HA_TOKEN"), backupToken: os.Getenv("BACKUP_TOKEN"), client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	s := &Service{c: c, token: os.Getenv("BRIDGE_TOKEN"), haToken: os.Getenv("HA_TOKEN"), client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	srv := &http.Server{Addr: c.Listen, Handler: s, ReadHeaderTimeout: 5 * time.Second}
 	log.Printf("listening on %s; enabled=%v", c.Listen, c.Enabled)
 	return srv.ListenAndServe()

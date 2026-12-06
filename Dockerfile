@@ -7,4 +7,4 @@ RUN addgroup -S bridge && adduser -S -G bridge bridge
 USER bridge
 COPY --from=build /nice-flor-bridge /usr/local/bin/nice-flor-bridge
 ENTRYPOINT ["nice-flor-bridge"]
-CMD ["backup-serve", "/config/config.json"]
+CMD ["serve", "/config/config.json"]

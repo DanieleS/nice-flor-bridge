@@ -140,19 +140,11 @@ func TestPairingService(t *testing.T) {
 		}
 	}))
 	defer ha.Close()
-	c := Config{Enabled: true, State: filepath.Join(t.TempDir(), "state"), HAURL: ha.URL, Remote: "remote.test", Format: "b1", Repeats: 7, Identity: "test-identity-123456", Channels: map[string]Channel{"one": {Serial: 1, Next: 10}}}
-	bc := c
-	bc.State = filepath.Join(t.TempDir(), "state")
-	if e := createState(c); e != nil {
+	c := Config{Enabled: true, State: filepath.Join(t.TempDir(), "state"), HAURL: ha.URL, Remote: "remote.test", Format: "b1", Repeats: 7, Channels: map[string]Channel{"one": {Serial: 1, Next: 10}}}
+	if e := initState(c); e != nil {
 		t.Fatal(e)
 	}
-	if e := createState(bc); e != nil {
-		t.Fatal(e)
-	}
-	backup := httptest.NewServer(&backupHandler{c: bc, token: "backup"})
-	defer backup.Close()
-	c.BackupURL = backup.URL
-	s := &Service{c: c, token: "bridge", haToken: "ha", backupToken: "backup", client: ha.Client()}
+	s := &Service{c: c, token: "bridge", haToken: "ha", client: ha.Client()}
 	call := func(token, confirm string) int {
 		r := httptest.NewRequest("POST", "/pair/one/open", nil)
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -171,10 +163,7 @@ func TestPairingService(t *testing.T) {
 	if call("bridge", "long-press") != 502 || calls != 2 {
 		t.Fatal("failed request")
 	}
-	for _, cfg := range []Config{c, bc} {
-		state, e := readState(cfg)
-		if e != nil || state.Counters["1"] != 12 {
-			t.Fatalf("counter state %+v %v", state, e)
-		}
+	if m, e := readState(c.State); e != nil || m["1"] != 12 {
+		t.Fatalf("counter state %+v %v", m, e)
 	}
 }

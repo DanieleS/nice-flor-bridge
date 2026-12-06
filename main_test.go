@@ -70,25 +70,17 @@ func TestService(t *testing.T) {
 		}
 	}))
 	defer ha.Close()
-	c := Config{Enabled: true, Listen: "127.0.0.1:0", State: filepath.Join(t.TempDir(), "state"), HAURL: ha.URL, Remote: "remote.test", Format: "b1", Repeats: 1, Identity: "test-identity-123456", BackupURL: "http://127.0.0.1:1", Channels: map[string]Channel{"one": {Serial: 1, Next: 10}}}
-	bc := c
-	bc.State = filepath.Join(t.TempDir(), "state")
-	if e := createState(bc); e != nil {
-		t.Fatal(e)
-	}
-	backup := httptest.NewServer(&backupHandler{c: bc, token: "backup"})
-	defer backup.Close()
-	c.BackupURL = backup.URL
+	c := Config{Enabled: true, Listen: "127.0.0.1:0", State: filepath.Join(t.TempDir(), "state"), HAURL: ha.URL, Remote: "remote.test", Format: "b1", Repeats: 1, Channels: map[string]Channel{"one": {Serial: 1, Next: 10}}}
 	if e := validate(c); e != nil {
 		t.Fatal(e)
 	}
-	if e := createState(c); e != nil {
+	if e := initState(c); e != nil {
 		t.Fatal(e)
 	}
-	if createState(c) == nil {
+	if initState(c) == nil {
 		t.Fatal("init overwrote state")
 	}
-	s := &Service{c: c, token: "bridge", haToken: "hatoken", backupToken: "backup", client: ha.Client()}
+	s := &Service{c: c, token: "bridge", haToken: "hatoken", client: ha.Client()}
 	call := func(token string) int {
 		r := httptest.NewRequest("POST", "/cover/one/open", nil)
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -113,12 +105,8 @@ func TestService(t *testing.T) {
 	if len(codes) != 20 {
 		t.Fatal(len(codes))
 	}
-	b, _ := os.ReadFile(c.State)
-	var state counterState
-	json.Unmarshal(b, &state)
-	m := state.Counters
-	if m["1"] != 30 {
-		t.Fatal(string(b))
+	if m, _ := readState(c.State); m["1"] != 30 {
+		t.Fatal(m)
 	}
 	mu.Lock()
 	fail = true
@@ -126,44 +114,64 @@ func TestService(t *testing.T) {
 	if call("bridge") != 502 {
 		t.Fatal("failure not reported")
 	}
-	b, _ = os.ReadFile(c.State)
-	json.Unmarshal(b, &state)
-	m = state.Counters
-	if m["1"] != 31 {
+	if m, _ := readState(c.State); m["1"] != 31 {
 		t.Fatal("failed send did not consume counter")
 	}
 	s.c.Enabled = false
 	if call("bridge") != 503 {
 		t.Fatal("disabled")
 	}
-	b, _ = os.ReadFile(c.State)
-	json.Unmarshal(b, &state)
-	m = state.Counters
-	if m["1"] != 31 {
+	if m, _ := readState(c.State); m["1"] != 31 {
 		t.Fatal("disabled consumed counter")
 	}
 }
 func TestExhaustion(t *testing.T) {
-	c := Config{Identity: "test-identity-123456", State: filepath.Join(t.TempDir(), "state"), Channels: map[string]Channel{"a": {Serial: 4, Next: 65535}}}
-	bc := c
-	bc.State = filepath.Join(t.TempDir(), "state")
-	if e := createState(c); e != nil {
+	c := Config{State: filepath.Join(t.TempDir(), "state"), Channels: map[string]Channel{"a": {Serial: 4, Next: 65535}}}
+	if e := initState(c); e != nil {
 		t.Fatal(e)
 	}
-	if e := createState(bc); e != nil {
+	if v, e := reserve(c, c.Channels["a"]); e != nil || v != 65535 {
+		t.Fatal(v, e)
+	}
+	if _, e := reserve(c, c.Channels["a"]); e == nil {
+		t.Fatal("wrapped")
+	}
+}
+func TestStateRecovery(t *testing.T) {
+	dir := t.TempDir()
+	c := Config{State: filepath.Join(dir, "state"), Channels: map[string]Channel{"a": {Serial: 4, Next: 100}}}
+	if _, e := reserve(c, c.Channels["a"]); e == nil {
+		t.Fatal("missing state file must fail, not restart from initial counters")
+	}
+	if e := initState(c); e != nil {
 		t.Fatal(e)
 	}
-	server := httptest.NewServer(&backupHandler{c: bc, token: "secret"})
-	defer server.Close()
-	c.BackupURL = server.URL
-	s := &Service{c: c, backupToken: "secret", client: server.Client()}
-	for i := 0; i < 2; i++ {
-		v, e := s.reserveDual(c.Channels["a"])
-		if i == 0 && (e != nil || v != 65535) {
-			t.Fatal(v, e)
+	if v, e := advance(c, "a", 50); e != nil || v != 150 {
+		t.Fatal(v, e)
+	}
+	if v, e := reserve(c, c.Channels["a"]); e != nil || v != 150 {
+		t.Fatal(v, e)
+	}
+	if v, e := advance(c, "a", 65535); e != nil || v != exhausted {
+		t.Fatal("advance must saturate", v, e)
+	}
+	if _, e := advance(c, "missing", 1); e == nil {
+		t.Fatal("unknown channel")
+	}
+	// A channel added later starts at its configured counter; others are kept.
+	c.Channels["b"] = Channel{Serial: 5, Next: 7}
+	if v, e := reserve(c, c.Channels["b"]); e != nil || v != 7 {
+		t.Fatal(v, e)
+	}
+	if m, _ := readState(c.State); m["4"] != exhausted || m["5"] != 8 {
+		t.Fatal(m)
+	}
+	for _, bad := range []string{`{"4":null}`, `{"4":65537}`, `{"x":1}`, `null`, `[]`, `{"4":-1}`} {
+		if e := os.WriteFile(c.State, []byte(bad), 0600); e != nil {
+			t.Fatal(e)
 		}
-		if i == 1 && e == nil {
-			t.Fatal("wrapped")
+		if _, e := reserve(c, c.Channels["a"]); e == nil {
+			t.Fatalf("accepted corrupt state %s", bad)
 		}
 	}
 }

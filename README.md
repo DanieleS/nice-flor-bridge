@@ -1,35 +1,46 @@
 # Nice Flor-S bridge
 
-Standalone Go service: HA template cover → authenticated HTTP request → rolling-code generation → HA `remote.send_command` → Broadlink RF. HA owns the Broadlink integration; this service does not connect to Broadlink directly. **Experimental: no hardware or Home Assistant installation has been tested.** Only automate equipment you own and ensure it is safe to operate remotely; consider obstructions, gates and local RF regulations. No position or actual motor state feedback is available; a successful response means HA accepted the service call, not that RF was transmitted or the motor moved. The example cover is optimistic, not a sensor.
+Small Go service that lets Home Assistant drive Nice Flor-S (433.92 MHz rolling code) shutters through a Broadlink RF blaster:
 
-## Counter safety model
+HA template cover → authenticated HTTP request to the bridge → rolling-code packet → HA `remote.send_command` → Broadlink RM4 Pro / RM Pro.
 
-The homelab state is primary and an independently stored OCI service keeps a monotonic maximum. Each command reads both, takes the per-serial maximum, advances it, durably writes the OCI copy and then the local copy, **before** asking HA to transmit. Both copies must be reachable and valid; otherwise the bridge fails closed. A lost response, crash or failed HA send may consume a counter. Never automatically retry: even a timeout can mean the command was sent. Excessive skipped values can exceed the receiver's acceptance window.
+HA owns the Broadlink integration; the bridge never talks to the Broadlink directly. **Experimental: not yet tested on real hardware.** There is no position feedback: a successful response only means HA accepted the service call. The example cover is optimistic.
 
-Both nodes use atomic replacement, file fsync and directory fsync. This depends on reliable persistent storage and filesystems honoring those operations; neither cloud snapshots nor defective storage guarantee it. This is not a consensus system: simultaneous rollback/loss of both copies, a cloned/reset service preserving the identity, an attacker, or receiver use by another transmitter can lead to reuse. There is no automatic way to detect all such rollbacks. Protect disks, backups and credentials, monitor failures, and retain independently verified high-water marks. If neither copy is known current, stop and recover with receiver-specific expertise; do not guess.
+## How the counter works
 
-**Exactly one active bridge instance per set of serials**, even across hosts, paths and failover sites. Local locking serializes its requests and RF sends; it is not distributed leader election or fencing. Stop and fence the old instance before starting another. Never use a serial assigned to a physical remote or another bridge. Remote PUTs are max-only and authenticated but are not leases; extra writers can burn counters or create unsafe RF ordering. The backup has no RF/HA access.
+Every Flor-S frame carries a 16-bit counter. The receiver accepts a code only if its counter is ahead of the last one it saw for that serial, so:
 
-## Initial setup (not a deployment)
+- **reusing** a counter is harmless: the receiver ignores it, the shutter simply doesn't move;
+- **skipping** counters is fine: the next higher code is accepted.
 
-1. Install Go 1.24+, run `go test -race ./...` and `go build -o nice-flor-bridge .`. Configure a private WireGuard tunnel between homelab and OCI. Bind OCI published port only to its WireGuard address; firewall it to the homelab peer, including OCI security rules. The backup protocol is HTTP + bearer token, **not TLS**: use it only inside that restricted authenticated tunnel, never public Internet. Restrict Docker-published ports at the host/OCI firewall too. Use separate long random `BACKUP_TOKEN`, `BRIDGE_TOKEN` and HA long-lived `HA_TOKEN`; don't commit them or config secrets. Protect environment files, process access and logs.
-2. Copy `config.example.json` separately to homelab `config.json` and OCI `oci-config.json`. Set identical unique random `identity` (at least 16 letters/digits/underscore/hyphen), identical channel serials and initial next counters. Store the identity independently; changing it is not recovery. Set `backup_url` to the OCI WireGuard HTTP origin without trailing slash, e.g. `http://10.44.0.2:8081`. The OCI config also needs valid HA and channel fields, but does not contact HA. Set OCI `listen` to `0.0.0.0:8081` inside its container and `state_file` to `/state/state.json`; homelab uses a private, persistent local path and bridge listen address. Restrict its API access, and use HTTPS or trusted private networking to HA.
-3. For a **brand-new virtual serial only**, determine the first unused `initial_next_counter` with full knowledge of receiver state. Initialize explicitly once on each independent machine: `./nice-flor-bridge init config.json` and `./nice-flor-bridge backup-init oci-config.json` respectively. Neither overwrites an existing file; neither starts automatically. Partial files on I/O errors require investigation. Do not initialize replacement state from an old initial counter. New channels need an offline, carefully reviewed migration of *both* states; changing config alone fails closed. Counter 65535 is usable once, then stops at 65536; no wrap.
-4. On OCI, `BACKUP_TOKEN=... ./nice-flor-bridge backup-serve oci-config.json`. Or adapt `compose.backup.example.yaml`: build from this repo, set the correct WG host IP, create private `oci-state` owned writable by the image's `bridge` user, and place the OCI config at `oci-config.json`. Set the token in a protected environment, then `docker compose -f compose.backup.example.yaml run --rm backup backup-init /config/config.json` **only for initial provisioning**, followed by `docker compose -f compose.backup.example.yaml up -d`. The host WG interface must exist before binding. Bind-mounted state must survive container recreation; don't use ephemeral container storage. No commands here have been run against OCI.
-5. Set HA URL, Broadlink `remote.*` entity, `format` (`b1` RM4 Pro, `b2` older RM Pro), and channels (decimal 28-bit unique serials); repeats 7 follows upstream. Pair the virtual remote according to the receiver manual; pairing and compatibility remain unverified. Set `BRIDGE_TOKEN`, `HA_TOKEN`, `BACKUP_TOKEN`, enable only after safety review, and run `./nice-flor-bridge serve config.json`. Merge `homeassistant.example.yaml`, edit URLs and secret, validate and restart HA. POST `/cover/<channel>/open`, `/stop`, `/close` with `Authorization: Bearer <BRIDGE_TOKEN>`.
+The bridge therefore keeps a single local state file (`{"<serial>": <next counter>}`), and writes the incremented counter atomically (temp file, fsync, rename, directory fsync) **before** asking HA to transmit. A failed or timed-out send still consumes the counter; nothing is retried automatically.
 
-## Experimental pairing long press
+If the state file is ever lost or restored from an old backup and the shutter stops responding, skip ahead:
 
-Normal commands send seven frames by default and may be too short for pairing. Only when you explicitly intend to pair equipment you own, have checked the receiver manual and made the equipment safe, send an authenticated POST to `/pair/<channel>/<open|stop|close>` with **both** `Authorization: Bearer <BRIDGE_TOKEN>` and `X-Pairing-Confirm: long-press`. Select the button and receiver pairing procedure appropriate to your equipment; this does not put the receiver into learning mode. Pairing is enabled only while the bridge is enabled. No RF test or pairing is automatic. Do not expose the API publicly; anyone holding the token can operate it, including pairing.
+```sh
+./nice-flor-bridge advance config.json living_room 200
+```
 
-This experimental endpoint reserves **one** counter durably in both stores and sends a single packet containing 64 consecutive frames using that counter; the four-bit repetition field cycles modulo 16. It is not HA's `num_repeats` feature: separate repeated short packets may introduce gaps and behave differently. The generated payload is 7,048 binary bytes for b1 or 7,044 for b2 (before base64), with an estimated 6.46 seconds of encoded pulse durations including the final gap. Hardware, HA, the Broadlink integration or device may impose packet or timing limits, truncate/reject it, or use a different repetition sequence; neither continuous RF output nor receiver pairing is verified. HA acceptance is not evidence of RF transmission or pairing. A failure or timeout may still consume the counter and may have transmitted; do not automatically retry, reset counters, or reinitialize state. Confirm receiver behavior independently and follow its manual and local RF rules.
+Don't jump by thousands at once: receivers accept forward jumps only within a limited window (the exact size is receiver-specific and unverified here). The counter does not wrap: 65535 is used once, then the channel reports "counter exhausted" (years of normal use).
 
-## Recovery and migration
+Run a single bridge instance per set of serials, and never reuse a serial that belongs to a physical remote.
 
-Stop and fence the bridge before recovery. Never delete or blindly reinitialize either state. If one intact copy is restored from a stale snapshot while the other is known current and remains intact, a subsequent command reconciles to the maximum before reserving; it may skip counters. Verify identity, channel set, paths, permissions and both high-water marks first. If state is missing, restore a verified same-identity copy deliberately while stopped, then verify both; missing files and identity/channel mismatches fail closed. No restoration procedure can prove safety when both copies may have rolled back. If one copy is reset to a lower value while keeping the same identity, the other only protects you if it has not also rolled back. Back up the independent state directories and record their provenance; do not snapshot/restore both together without considering this failure mode.
+## Setup
 
-The original pre-dual-store format is a JSON object mapping decimal serials to next counters. **Upgrade is not automatic:** stop/fence the old bridge, securely preserve and independently verify its latest state, then construct both new files as `{"identity":"<same-id>","counters":{"<serial>":<verified-next>}}`, with all configured serials and values including exhausted sentinel 65536. Provision on independent durable filesystems with mode 0600, fsync files and parent directories, verify both copies and test while disabled. Never run `init` with initial values for an existing paired serial. If latest state is uncertain, do not enable.
+1. Install Go 1.24+, then `go test -race ./...` and `go build -o nice-flor-bridge .` (or build the Dockerfile).
+2. Copy `config.example.json` to `config.json`:
+   - `ha_url`, `remote_entity` (your Broadlink `remote.*` entity), `format` (`b1` for RM4 Pro, `b2` for older RM Pro);
+   - `channels`: one entry per shutter, each with a **new, unique** random 28-bit decimal `serial` and `initial_next_counter` (0 is fine for a brand-new serial);
+   - `state_file`: a persistent local path. Channels added later start from their `initial_next_counter` automatically.
+3. Create the state once: `./nice-flor-bridge init config.json` (it refuses to overwrite an existing file).
+4. Pair each virtual remote with its receiver (see below), then set `"enabled": true`.
+5. Run `BRIDGE_TOKEN=... HA_TOKEN=... ./nice-flor-bridge serve config.json`. `HA_TOKEN` is an HA long-lived token; `BRIDGE_TOKEN` is a long random secret. Keep the API on a private network.
+6. Merge `homeassistant.example.yaml` into HA, put `nice_bridge_authorization: "Bearer <BRIDGE_TOKEN>"` in `secrets.yaml`, restart HA. The cover calls `POST /cover/<channel>/open|stop|close`.
+
+## Pairing
+
+PAIRING_SECTION
 
 ## Attribution
 
-Encoder and `tables.bin` adapted from [galerio/nice-flors-rolling-code-ha](https://github.com/galerio/nice-flors-rolling-code-ha), commit `6972246c93641c38d02996e2ffd3617e38b29b9b`, MIT license retained in `LICENSE.upstream`. Vector in tests was generated by that upstream Python encoder. See upstream documentation for protocol and decoding details. This is an independent initial implementation, not endorsed by Nice or the upstream authors.
+Encoder and `tables.bin` adapted from [galerio/nice-flors-rolling-code-ha](https://github.com/galerio/nice-flors-rolling-code-ha), commit `6972246c93641c38d02996e2ffd3617e38b29b9b`, MIT license retained in `LICENSE.upstream`. Test vectors were generated by that upstream Python encoder. Independent implementation, not endorsed by Nice or the upstream authors.
