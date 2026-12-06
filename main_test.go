@@ -70,17 +70,25 @@ func TestService(t *testing.T) {
 		}
 	}))
 	defer ha.Close()
-	c := Config{Enabled: true, Listen: "127.0.0.1:0", State: filepath.Join(t.TempDir(), "state"), HAURL: ha.URL, Remote: "remote.test", Format: "b1", Repeats: 1, Channels: map[string]Channel{"one": {Serial: 1, Next: 10}}}
+	c := Config{Enabled: true, Listen: "127.0.0.1:0", State: filepath.Join(t.TempDir(), "state"), HAURL: ha.URL, Remote: "remote.test", Format: "b1", Repeats: 1, Identity: "test-identity-123456", BackupURL: "http://127.0.0.1:1", Channels: map[string]Channel{"one": {Serial: 1, Next: 10}}}
+	bc := c
+	bc.State = filepath.Join(t.TempDir(), "state")
+	if e := createState(bc); e != nil {
+		t.Fatal(e)
+	}
+	backup := httptest.NewServer(&backupHandler{c: bc, token: "backup"})
+	defer backup.Close()
+	c.BackupURL = backup.URL
 	if e := validate(c); e != nil {
 		t.Fatal(e)
 	}
-	if e := initialize(c); e != nil {
+	if e := createState(c); e != nil {
 		t.Fatal(e)
 	}
-	if initialize(c) == nil {
+	if createState(c) == nil {
 		t.Fatal("init overwrote state")
 	}
-	s := &Service{c: c, token: "bridge", haToken: "hatoken", client: ha.Client()}
+	s := &Service{c: c, token: "bridge", haToken: "hatoken", backupToken: "backup", client: ha.Client()}
 	call := func(token string) int {
 		r := httptest.NewRequest("POST", "/cover/one/open", nil)
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -106,8 +114,9 @@ func TestService(t *testing.T) {
 		t.Fatal(len(codes))
 	}
 	b, _ := os.ReadFile(c.State)
-	var m map[string]uint32
-	json.Unmarshal(b, &m)
+	var state counterState
+	json.Unmarshal(b, &state)
+	m := state.Counters
 	if m["1"] != 30 {
 		t.Fatal(string(b))
 	}
@@ -118,7 +127,8 @@ func TestService(t *testing.T) {
 		t.Fatal("failure not reported")
 	}
 	b, _ = os.ReadFile(c.State)
-	json.Unmarshal(b, &m)
+	json.Unmarshal(b, &state)
+	m = state.Counters
 	if m["1"] != 31 {
 		t.Fatal("failed send did not consume counter")
 	}
@@ -127,18 +137,28 @@ func TestService(t *testing.T) {
 		t.Fatal("disabled")
 	}
 	b, _ = os.ReadFile(c.State)
-	json.Unmarshal(b, &m)
+	json.Unmarshal(b, &state)
+	m = state.Counters
 	if m["1"] != 31 {
 		t.Fatal("disabled consumed counter")
 	}
 }
 func TestExhaustion(t *testing.T) {
-	c := Config{State: filepath.Join(t.TempDir(), "state"), Channels: map[string]Channel{"a": {Serial: 4, Next: 65535}}}
-	if e := initialize(c); e != nil {
+	c := Config{Identity: "test-identity-123456", State: filepath.Join(t.TempDir(), "state"), Channels: map[string]Channel{"a": {Serial: 4, Next: 65535}}}
+	bc := c
+	bc.State = filepath.Join(t.TempDir(), "state")
+	if e := createState(c); e != nil {
 		t.Fatal(e)
 	}
+	if e := createState(bc); e != nil {
+		t.Fatal(e)
+	}
+	server := httptest.NewServer(&backupHandler{c: bc, token: "secret"})
+	defer server.Close()
+	c.BackupURL = server.URL
+	s := &Service{c: c, backupToken: "secret", client: server.Client()}
 	for i := 0; i < 2; i++ {
-		v, e := reserve(c, c.Channels["a"])
+		v, e := s.reserveDual(c.Channels["a"])
 		if i == 0 && (e != nil || v != 65535) {
 			t.Fatal(v, e)
 		}

@@ -25,20 +25,22 @@ type Channel struct {
 	Next   uint32 `json:"initial_next_counter"`
 }
 type Config struct {
-	Enabled  bool               `json:"enabled"`
-	Listen   string             `json:"listen"`
-	State    string             `json:"state_file"`
-	HAURL    string             `json:"ha_url"`
-	Remote   string             `json:"remote_entity"`
-	Format   string             `json:"format"`
-	Repeats  int                `json:"repeats"`
-	Channels map[string]Channel `json:"channels"`
+	Enabled   bool               `json:"enabled"`
+	Listen    string             `json:"listen"`
+	State     string             `json:"state_file"`
+	HAURL     string             `json:"ha_url"`
+	Remote    string             `json:"remote_entity"`
+	Format    string             `json:"format"`
+	Repeats   int                `json:"repeats"`
+	Channels  map[string]Channel `json:"channels"`
+	BackupURL string             `json:"backup_url"`
+	Identity  string             `json:"identity"`
 }
 type Service struct {
-	c              Config
-	token, haToken string
-	client         *http.Client
-	mu             sync.Mutex
+	c                           Config
+	token, haToken, backupToken string
+	client                      *http.Client
+	mu                          sync.Mutex
 }
 
 var nameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -47,6 +49,10 @@ func validate(c Config) error {
 	u, e := url.Parse(c.HAURL)
 	if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("invalid ha_url")
+	}
+	bu, be := url.Parse(c.BackupURL)
+	if be != nil || bu.Scheme != "http" || bu.Host == "" || bu.User != nil || bu.RawQuery != "" || bu.Fragment != "" || bu.Path != "" || !nameRE.MatchString(c.Identity) || len(c.Identity) < 16 {
+		return errors.New("backup_url must be a private HTTP origin and identity must be at least 16 safe characters")
 	}
 	if c.Listen == "" || c.State == "" || !strings.HasPrefix(c.Remote, "remote.") || (c.Format != "b1" && c.Format != "b2") || c.Repeats < 1 || c.Repeats > 15 || len(c.Channels) == 0 {
 		return errors.New("invalid configuration")
@@ -94,79 +100,6 @@ func lock(path string) (*os.File, error) {
 	return f, nil
 }
 func unlock(f *os.File) { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }
-func initialize(c Config) error {
-	l, e := lock(c.State)
-	if e != nil {
-		return e
-	}
-	defer unlock(l)
-	m := map[string]uint32{}
-	for _, ch := range c.Channels {
-		m[fmt.Sprint(ch.Serial)] = ch.Next
-	}
-	b, _ := json.Marshal(m)
-	f, e := os.OpenFile(c.State, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if e != nil {
-		return e
-	}
-	if _, e = f.Write(b); e == nil {
-		e = f.Sync()
-	}
-	ce := f.Close()
-	if e == nil {
-		e = ce
-	}
-	if e == nil {
-		e = syncDir(c.State)
-	}
-	return e
-}
-func reserve(c Config, ch Channel) (uint16, error) {
-	b, e := os.ReadFile(c.State)
-	if e != nil {
-		return 0, e
-	}
-	var m map[string]uint32
-	if e = json.Unmarshal(b, &m); e != nil || m == nil {
-		return 0, errors.New("invalid state")
-	}
-	key := fmt.Sprint(ch.Serial)
-	v, ok := m[key]
-	if !ok || v > 65535 {
-		return 0, errors.New("counter missing or exhausted")
-	}
-	m[key] = v + 1
-	b, e = json.Marshal(m)
-	if e != nil {
-		return 0, e
-	}
-	f, e := os.CreateTemp(filepath.Dir(c.State), ".counter-*")
-	if e != nil {
-		return 0, e
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if e = f.Chmod(0600); e == nil {
-		_, e = f.Write(b)
-	}
-	if e == nil {
-		e = f.Sync()
-	}
-	ce := f.Close()
-	if e == nil {
-		e = ce
-	}
-	if e != nil {
-		return 0, e
-	}
-	if e = os.Rename(tmp, c.State); e != nil {
-		return 0, e
-	}
-	if e = syncDir(c.State); e != nil {
-		return 0, e
-	}
-	return uint16(v), nil
-}
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	expected := sha256.Sum256([]byte("Bearer " + s.token))
 	actual := sha256.Sum256([]byte(r.Header.Get("Authorization")))
@@ -206,7 +139,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlock(l)
-	counter, e := reserve(s.c, ch)
+	counter, e := s.reserveDual(ch)
 	if e != nil {
 		log.Printf("counter: %v", e)
 		http.Error(w, "state unavailable", 500)
@@ -240,15 +173,25 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, `{"accepted":true}`)
 }
 func run() error {
-	if len(os.Args) != 3 || (os.Args[1] != "serve" && os.Args[1] != "init") {
-		return errors.New("usage: nice-flor-bridge init|serve config.json")
+	if len(os.Args) != 3 || (os.Args[1] != "serve" && os.Args[1] != "init" && os.Args[1] != "backup-init" && os.Args[1] != "backup-serve") {
+		return errors.New("usage: nice-flor-bridge init|serve|backup-init|backup-serve config.json")
 	}
 	c, e := readConfig(os.Args[2])
 	if e != nil {
 		return e
 	}
-	if os.Args[1] == "init" {
-		return initialize(c)
+	if os.Args[1] == "init" || os.Args[1] == "backup-init" {
+		return createState(c)
+	}
+	if os.Getenv("BACKUP_TOKEN") == "" {
+		return errors.New("BACKUP_TOKEN required")
+	}
+	if _, e = readState(c); e != nil {
+		return fmt.Errorf("state unavailable: %w", e)
+	}
+	if os.Args[1] == "backup-serve" {
+		srv := &http.Server{Addr: c.Listen, Handler: &backupHandler{c: c, token: os.Getenv("BACKUP_TOKEN")}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+		return srv.ListenAndServe()
 	}
 	if os.Getenv("BRIDGE_TOKEN") == "" || os.Getenv("HA_TOKEN") == "" {
 		return errors.New("BRIDGE_TOKEN and HA_TOKEN required")
@@ -256,7 +199,7 @@ func run() error {
 	if _, e = os.Stat(c.State); e != nil {
 		return fmt.Errorf("initialize state first: %w", e)
 	}
-	s := &Service{c: c, token: os.Getenv("BRIDGE_TOKEN"), haToken: os.Getenv("HA_TOKEN"), client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	s := &Service{c: c, token: os.Getenv("BRIDGE_TOKEN"), haToken: os.Getenv("HA_TOKEN"), backupToken: os.Getenv("BACKUP_TOKEN"), client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	srv := &http.Server{Addr: c.Listen, Handler: s, ReadHeaderTimeout: 5 * time.Second}
 	log.Printf("listening on %s; enabled=%v", c.Listen, c.Enabled)
 	return srv.ListenAndServe()

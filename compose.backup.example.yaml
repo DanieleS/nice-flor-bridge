@@ -1,0 +1,16 @@
+# OCI backup example only. Create the private directories and config first.
+services:
+  backup:
+    build: .
+    restart: unless-stopped
+    command: ["backup-serve", "/config/config.json"]
+    environment:
+      BACKUP_TOKEN: ${BACKUP_TOKEN:?set BACKUP_TOKEN securely}
+    ports:
+      - "10.44.0.2:8081:8081" # replace with OCI host WireGuard address
+    volumes:
+      - ./oci-config.json:/config/config.json:ro
+      - ./oci-state:/state
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
