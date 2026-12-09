@@ -16,16 +16,19 @@ var assets embed.FS
 var tables, _ = assets.ReadFile("tables.bin")
 
 const (
-	// pairingFrames is a continuous press of ~9.1 s on one counter (repeat nibble
-	// cycling 1..15,0 like a held remote). Nice manuals ask to hold the new
-	// remote's key at least 5 s (TT units), 7 s (OXI) or 8 s (Era motors) in the
-	// "copy from a paired remote" procedure.
-	pairingFrames = 84
-	// packetFrames is the most frames one Broadlink packet can carry. Measured on
-	// an RM4 Pro: 12 frames (1328 bytes) are sent, 14 (1548 bytes) are refused
-	// with "[Errno -7] Control key is expired", and ~70 or more time out in HA.
-	// So a long press goes out as several packets sent back to back.
-	packetFrames = 12
+	// A long press is ONE Broadlink packet of holdFrames frames in the b2 format,
+	// whose second byte tells the Broadlink to transmit holdCopies-1 extra
+	// copies by itself. Measured on an RM4 Pro (firmware 62093, 2026-12-09):
+	//   - the copies follow each other with ~30 ms of extra silence, and a Nice
+	//     Era Mat motor reads the whole thing as one held key;
+	//   - a b2 packet of 10 frames (1104 bytes) is transmitted, one of 11 frames
+	//     (1214 bytes) is acknowledged and silently NOT transmitted;
+	//   - packets sent one after the other over the network do not work: the
+	//     joins carry 20-200 ms of jitter and the motor reads them as releases.
+	// 8 copies of 10 frames last ~8.7 s. Nice manuals ask to hold the new
+	// remote's key at least 5 s (TT units), 7 s (OXI) or 8 s (Era motors).
+	holdFrames = 10
+	holdCopies = 8
 	// Gap after each frame. frameGapUs is the upstream encoder's; heldGapUs is
 	// what a real Era MiniWay sends while held, captured through the Broadlink.
 	// Normal commands keep the upstream value (its test vectors pin it); the
@@ -39,40 +42,30 @@ func packet(serial uint32, counter uint16, button, repeats int, format string) (
 	if repeats < 1 || repeats > 15 {
 		return "", fmt.Errorf("invalid encoding parameters")
 	}
-	return encodeFrames(serial, counter, button, repeats, format)
-}
-
-// encodeFrames encodes a whole press of `repeats` frames as one packet.
-func encodeFrames(serial uint32, counter uint16, button, repeats int, format string) (string, error) {
-	code, _, e := encodeRange(serial, counter, button, 1, repeats, repeats, frameGapUs, format)
+	code, _, e := encode(serial, counter, button, repeats, frameGapUs, lastGapUs, format, 0)
 	return code, e
 }
 
-// holdPackets encodes a long press (pairingFrames frames, one counter) as
-// packets of at most packetFrames frames. The repeat nibble keeps counting
-// across packets and only the very last frame carries the long trailer, so
-// sent back to back they read as one held key. Each packet comes with its RF
-// duration, which is when the next one should start.
-func holdPackets(serial uint32, counter uint16, button int, format string) ([]string, []time.Duration, error) {
-	var codes []string
-	var durs []time.Duration
-	for from := 1; from <= pairingFrames; from += packetFrames {
-		to := min(from+packetFrames-1, pairingFrames)
-		code, d, e := encodeRange(serial, counter, button, from, to, pairingFrames, heldGapUs, format)
-		if e != nil {
-			return nil, nil, e
-		}
-		codes = append(codes, code)
-		durs = append(durs, d)
-	}
-	return codes, durs, nil
+// holdPacket encodes a long press on one counter and returns how long the
+// Broadlink transmits it. Always b2: the RM4 Pro's own b1 format has no repeat
+// count (its second byte is a fixed 0xc0), and the RM4 Pro accepts b2 too.
+// Every frame, the last included, is followed by the held-key gap, so that the
+// copies join like the frames inside one.
+//
+// The repeat nibble runs 1..holdFrames and starts over at every copy, while a
+// real remote counts 1..15,0 through the whole press. The Era Mat does not
+// mind; a full cycle (16 frames) would not fit in one packet anyway.
+func holdPacket(serial uint32, counter uint16, button int) (string, time.Duration, error) {
+	code, d, e := encode(serial, counter, button, holdFrames, heldGapUs, heldGapUs, "b2", holdCopies-1)
+	return code, d * holdCopies, e
 }
 
-// encodeRange encodes frames from..to of a press `total` frames long, with
-// gapUs after every frame but the last of the press. It also returns the
-// packet's RF duration. The repetition field is four bits and wraps.
-func encodeRange(serial uint32, counter uint16, button, from, to, total, gapUs int, format string) (string, time.Duration, error) {
-	if serial > 0xfffffff || (button != 1 && button != 2 && button != 4) || from < 1 || to < from || to > total || total > pairingFrames || (format != "b1" && format != "b2") || len(tables) != 131328 {
+// encode builds one packet of `frames` frames on one counter, with gapUs
+// after each frame and endUs after the last, and returns the RF duration of
+// one copy. extra is the Broadlink repeat count (b2 only): how many more times
+// the device transmits the packet on its own.
+func encode(serial uint32, counter uint16, button, frames, gapUs, endUs int, format string, extra int) (string, time.Duration, error) {
+	if serial > 0xfffffff || (button != 1 && button != 2 && button != 4) || frames < 1 || frames > 15 || extra < 0 || extra > 255 || (format != "b1" && format != "b2") || (format == "b1" && extra != 0) || len(tables) != 131328 {
 		return "", 0, fmt.Errorf("invalid encoding parameters")
 	}
 	enc := uint64(binary.LittleEndian.Uint16(tables[int(counter)*2:]))
@@ -89,7 +82,7 @@ func encodeRange(serial uint32, counter uint16, button, from, to, total, gapUs i
 			data = append(data, 0, byte(ticks>>8), byte(ticks))
 		}
 	}
-	for rep := from; rep <= to; rep++ {
+	for rep := 1; rep <= frames; rep++ {
 		word := (uint64(button)<<48 | (uint64((rep&15)^button^15)<<4|((s>>24)^ki)&15)<<40 | enc<<24 | (((s>>16)&255)^ki)<<16 | (((s>>8)&255)^ki)<<8 | ((s & 255) ^ ki)) ^ 0xfffffffffffff
 		add(1492)
 		add(1492)
@@ -103,8 +96,8 @@ func encodeRange(serial uint32, counter uint16, button, from, to, total, gapUs i
 			}
 		}
 		add(1492)
-		if rep == total {
-			add(lastGapUs)
+		if rep == frames {
+			add(endUs)
 		} else {
 			add(gapUs)
 		}
@@ -115,7 +108,7 @@ func encodeRange(serial uint32, counter uint16, button, from, to, total, gapUs i
 		binary.LittleEndian.PutUint16(out[2:], uint16(len(data)+4))
 		binary.LittleEndian.PutUint32(out[4:], 433920)
 	} else {
-		out = []byte{0xb2, 0, 0, 0}
+		out = []byte{0xb2, byte(extra), 0, 0}
 		binary.LittleEndian.PutUint16(out[2:], uint16(len(data)))
 	}
 	// Broadlink ticks are 8192/269 µs.

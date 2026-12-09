@@ -22,6 +22,9 @@ import (
 type Channel struct {
 	Serial uint32 `json:"serial"`
 	Next   uint32 `json:"initial_next_counter"`
+	// Swap exchanges open and close. The remote's ▲ key is "open" for a shutter
+	// but retracts, i.e. closes, an awning.
+	Swap bool `json:"swap_open_close,omitempty"`
 }
 type Config struct {
 	Enabled  bool               `json:"enabled"`
@@ -38,7 +41,7 @@ type Service struct {
 	token, haToken string
 	client         *http.Client
 	mu             sync.Mutex
-	noSpacing      bool // tests: send the packets of a long press without waiting
+	noWait         bool // tests: don't wait for the long press to end
 }
 
 // send asks HA to transmit one Broadlink packet.
@@ -121,11 +124,15 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// Key 1 is ▲, 2 is ■, 4 is ▼.
 	buttons := map[string]int{"open": 1, "stop": 2, "close": 4}
 	button, ok := buttons[parts[2]]
 	if !ok {
 		http.NotFound(w, r)
 		return
+	}
+	if ch.Swap && button != 2 {
+		button ^= 5
 	}
 	if !s.c.Enabled {
 		http.Error(w, "disabled", 503)
@@ -139,41 +146,30 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "state unavailable", 500)
 		return
 	}
-	var codes []string
-	var durs []time.Duration
+	var code string
+	var hold time.Duration
 	if pairing {
-		codes, durs, e = holdPackets(ch.Serial, counter, button, s.c.Format)
+		code, hold, e = holdPacket(ch.Serial, counter, button)
 	} else {
-		var code string
 		code, e = packet(ch.Serial, counter, button, s.c.Repeats, s.c.Format)
-		codes = []string{code}
 	}
 	if e != nil {
 		http.Error(w, "encoding failed", 500)
 		return
 	}
-	// Each packet starts when the previous one's RF ends, without waiting for
-	// HA: the Broadlink answers in ~0.1 s, before it has finished transmitting,
-	// so the packets come out back to back. Nothing is retried.
-	errs := make(chan error, len(codes))
-	var at time.Duration
-	start := time.Now()
-	for i, code := range codes {
-		if i > 0 && !s.noSpacing {
-			at += durs[i-1]
-			time.Sleep(time.Until(start.Add(at)))
-		}
-		go func(code string) { errs <- s.send(r, code) }(code)
-	}
-	for range codes {
-		if err := <-errs; err != nil && e == nil {
-			e = err
-		}
-	}
-	if e != nil {
+	if e = s.send(r, code); e != nil {
 		log.Printf("send: %v", e)
 		http.Error(w, e.Error()+"; counter consumed", 502)
 		return
+	}
+	// The Broadlink answers at once and then transmits the long press on its
+	// own. Answer, and release the lock, only when it is over: a command sent
+	// meanwhile would wait inside the Broadlink and could time out in HA.
+	if hold > 0 && !s.noWait {
+		select {
+		case <-time.After(hold + time.Second):
+		case <-r.Context().Done():
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	fmt.Fprintln(w, `{"accepted":true}`)
