@@ -48,7 +48,11 @@ The virtual remote has a new serial, so the receiver must learn it once. Most Ni
 | FLOR-S remotes / FLOX2R | hold NEW ≥ 5 s → OLD 3 slow presses → NEW 1 press | Nice FLOR-S instructions |
 | Era Mat A tubular motor | hold NEW 8 s → OLD 3 pulses (0.5 s) → NEW 1 pulse, 60 s per step | Era Mat A manual |
 
-The "hold NEW" step is the problem: a normal command is only 7 frames (~0.7 s), and HA's `num_repeats` inserts gaps of ≥ 0.4 s that would look like separate presses. So the bridge has a dedicated endpoint that sends **one** Broadlink packet with 96 consecutive frames on a single counter (~9.7 s of RF, 10,568 bytes; the repeat nibble cycles like a held remote):
+The "hold NEW" step is the problem: a normal command is only 7 frames (~0.7 s), HA's `num_repeats` inserts gaps of ≥ 0.4 s that would look like separate presses, and **one Broadlink packet can't carry a long press**. Measured on an RM4 Pro (2026-12-09): 12 frames (1,328 bytes) are sent, 14 frames (1,548 bytes) are refused with `[Errno -7] Control key is expired`, and from ~70 frames HA times out after 10 s.
+
+So the pairing endpoint sends **84 frames on a single counter (~9.1 s) as 7 packets of 12**, each started when the previous one's RF ends. The Broadlink acknowledges a packet in ~0.1 s, before it has finished transmitting, so they come out back to back. The repeat nibble keeps counting across packets like a held remote, and the gap between frames is 24.6 ms, as captured from a real Era MiniWay (normal commands keep the upstream 16.8 ms). Whether the joins between packets are short enough for a receiver to see one press is not verified without an SDR.
+
+The encoder itself is verified: a real MiniWay's ■ learned by the Broadlink (`remote.learn_command`, `command_type: rf`) decodes with these tables to a consistent serial, counter and button across all its frames.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $BRIDGE_TOKEN" -H "X-Pairing-Confirm: long-press" \
@@ -65,9 +69,9 @@ Procedure with the bridge enabled (`"enabled": true`; pairing is refused while d
 Prior art: Flipper Zero users report pairing an emulated Flor-S remote this way (hold ~5–7 s, old remote 3×, new 1×). Nobody has reported doing it through a Broadlink.
 
 **Open risks — test before relying on it:**
-- **Broadlink packet size/duration.** python-broadlink and HA don't limit the payload, but the RM4 Pro / RM Pro firmware limit is undocumented; a ~10 KB packet may be truncated, rejected or ignored silently. Long RF codes are reported to be slow on the RM4 Pro.
-- **Timeouts and duplicates.** python-broadlink resends a packet every 1 s until the device answers (timeout ~5 s in HA). If the device only answers after transmitting, the hold may be sent twice or HA may report an error even though RF went out. Both are harmless for the counter (same code), but the bridge may answer 502.
-- **Best check:** watch the transmission with an SDR (e.g. RTL-SDR + `rtl_433` or URH) and confirm one continuous ~9.7 s burst with no gaps before trying it on the receiver. Without an SDR, just try it: a failed attempt only costs a counter.
+- **Joins between packets.** Scheduling comes from the bridge through HA, so each join carries some jitter. If a receiver reads one as a release, the hold is too short.
+- **Older RM Pro (`b2`).** The packet limit was measured on an RM4 Pro only.
+- **Best check:** watch the transmission with an SDR (e.g. RTL-SDR + `rtl_433` or URH) and confirm one continuous ~9.1 s burst. Without an SDR, just try it: a failed attempt only costs a counter.
 
 On TT units use the ■ (stop) key for every step and an old remote memorised in Mode I; two short flashes followed by a long one mean memorisation is locked, six long flashes mean memory is full (30 remotes). If copying is disabled or doesn't work, fall back to the receiver key (OXI "Mode 1": hold key A until the LED lights, then the hold step) or the motor's power-cycle procedure from its manual.
 

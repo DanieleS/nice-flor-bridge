@@ -38,6 +38,28 @@ type Service struct {
 	token, haToken string
 	client         *http.Client
 	mu             sync.Mutex
+	noSpacing      bool // tests: send the packets of a long press without waiting
+}
+
+// send asks HA to transmit one Broadlink packet.
+func (s *Service) send(r *http.Request, code string) error {
+	body, _ := json.Marshal(map[string]any{"entity_id": s.c.Remote, "command": code, "num_repeats": 1})
+	req, e := http.NewRequestWithContext(r.Context(), "POST", strings.TrimRight(s.c.HAURL, "/")+"/api/services/remote/send_command", bytes.NewReader(body))
+	if e != nil {
+		return errors.New("send failed")
+	}
+	req.Header.Set("Authorization", "Bearer "+s.haToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, e := s.client.Do(req)
+	if e != nil {
+		return errors.New("send uncertain")
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errors.New("HA rejected")
+	}
+	return nil
 }
 
 var nameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -117,33 +139,40 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "state unavailable", 500)
 		return
 	}
-	var code string
+	var codes []string
+	var durs []time.Duration
 	if pairing {
-		code, e = encodeFrames(ch.Serial, counter, button, pairingFrames, s.c.Format)
+		codes, durs, e = holdPackets(ch.Serial, counter, button, s.c.Format)
 	} else {
+		var code string
 		code, e = packet(ch.Serial, counter, button, s.c.Repeats, s.c.Format)
+		codes = []string{code}
 	}
 	if e != nil {
 		http.Error(w, "encoding failed", 500)
 		return
 	}
-	body, _ := json.Marshal(map[string]any{"entity_id": s.c.Remote, "command": code, "num_repeats": 1})
-	req, e := http.NewRequestWithContext(r.Context(), "POST", strings.TrimRight(s.c.HAURL, "/")+"/api/services/remote/send_command", bytes.NewReader(body))
-	if e != nil {
-		http.Error(w, "send failed; counter consumed", 502)
-		return
+	// Each packet starts when the previous one's RF ends, without waiting for
+	// HA: the Broadlink answers in ~0.1 s, before it has finished transmitting,
+	// so the packets come out back to back. Nothing is retried.
+	errs := make(chan error, len(codes))
+	var at time.Duration
+	start := time.Now()
+	for i, code := range codes {
+		if i > 0 && !s.noSpacing {
+			at += durs[i-1]
+			time.Sleep(time.Until(start.Add(at)))
+		}
+		go func(code string) { errs <- s.send(r, code) }(code)
 	}
-	req.Header.Set("Authorization", "Bearer "+s.haToken)
-	req.Header.Set("Content-Type", "application/json")
-	resp, e := s.client.Do(req)
-	if e != nil {
-		http.Error(w, "send uncertain; counter consumed", 502)
-		return
+	for range codes {
+		if err := <-errs; err != nil && e == nil {
+			e = err
+		}
 	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		http.Error(w, "HA rejected; counter consumed", 502)
+	if e != nil {
+		log.Printf("send: %v", e)
+		http.Error(w, e.Error()+"; counter consumed", 502)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
