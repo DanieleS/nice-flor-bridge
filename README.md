@@ -37,6 +37,28 @@ Run a single bridge instance per set of serials, and never reuse a serial that b
 5. Run `BRIDGE_TOKEN=... HA_TOKEN=... ./nice-flor-bridge serve config.json`. `HA_TOKEN` is an HA long-lived token; `BRIDGE_TOKEN` is a long random secret. Keep the API on a private network.
 6. Merge `homeassistant.example.yaml` into HA, put `nice_bridge_authorization: "Bearer <BRIDGE_TOKEN>"` in `secrets.yaml`, restart HA. The cover calls `POST /cover/<channel>/open|stop|close`.
 
+### With Docker
+
+Every push to `main` builds a multi-arch image (amd64 and arm64): `ghcr.io/danieles/nice-flor-bridge`. Use a dated tag from the [package page](https://github.com/DanieleS/nice-flor-bridge/pkgs/container/nice-flor-bridge), such as `2026.12.09-0ff5943`, not `main`, which moves.
+
+The container runs as UID 10001 and by default executes `serve /config/config.json`. Point `state_file` at a mounted directory that UID can write, and listen on `0.0.0.0:8080` instead of the example's loopback address.
+
+```sh
+IMG=ghcr.io/danieles/nice-flor-bridge:2026.12.09-0ff5943
+mkdir state && sudo chown 10001:10001 state      # config.json: "state_file": "/state/state.json"
+
+# once: create the state
+docker run --rm -v "$PWD/config.json:/config/config.json:ro" -v "$PWD/state:/state" $IMG init /config/config.json
+
+docker run -d --name nice-flor-bridge --restart unless-stopped \
+  -e BRIDGE_TOKEN=... -e HA_TOKEN=... \
+  -v "$PWD/config.json:/config/config.json:ro" -v "$PWD/state:/state" \
+  -p 127.0.0.1:8080:8080 $IMG
+
+# later, to skip counters
+docker exec nice-flor-bridge nice-flor-bridge advance /config/config.json living_room 200
+```
+
 ## Pairing
 
 The virtual remote has a new serial, so the receiver must learn it once. Most Nice receivers and motors can **copy from an already paired remote** without touching the control unit. Check your model's manual; the installer may have disabled this.
